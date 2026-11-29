@@ -47,6 +47,105 @@ interface FetchConfig {
 
 const cacheStores = new WeakMap<AxiosInstance, Map<string, CacheEntry>>()
 
+const BILIBILI_SHORT_HOST = /^(?:b23\.tv|b23\.wtf|bili2233\.cn|bili\d+\.cn)$/i
+const BILIBILI_VIDEO_PATH = /^\/video\/([ab]v[0-9a-zA-Z_-]+)/i
+const BV_ID_PATTERN = /(?:bilibili\.com\/video\/|bv)([ab]v[0-9a-zA-Z_-]{6,})/i
+
+interface ShortLinkEntry {
+  url: string
+  expire: number
+}
+
+const shortLinkCacheStores = new WeakMap<AxiosInstance, Map<string, ShortLinkEntry>>()
+
+function getShortLinkStore(http: AxiosInstance): Map<string, ShortLinkEntry> {
+  let store = shortLinkCacheStores.get(http)
+  if (!store) {
+    store = new Map()
+    shortLinkCacheStores.set(http, store)
+  }
+  return store
+}
+
+function getHostname(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+function isBilibiliShortLink(url: string): boolean {
+  return BILIBILI_SHORT_HOST.test(getHostname(url))
+}
+
+function normalizeBilibiliUrl(url: string): string {
+  try {
+    const parsed = new URL(url)
+    const host = parsed.hostname.toLowerCase()
+    if (host !== 'bilibili.com' && !host.endsWith('.bilibili.com')) return url
+    const match = parsed.pathname.match(BILIBILI_VIDEO_PATH)
+    if (!match) return url
+    const page = parsed.searchParams.get('p')
+    const suffix = page && /^\d+$/.test(page) ? `?p=${page}` : ''
+    return `https://www.bilibili.com/video/${match[1]}${suffix}`
+  } catch {
+    return url
+  }
+}
+
+export async function resolveShortLink(http: AxiosInstance, url: string, config: FetchConfig): Promise<string> {
+  if (!isBilibiliShortLink(url)) return url
+  const store = getShortLinkStore(http)
+  const cached = store.get(url)
+  if (cached && cached.expire > Date.now()) {
+    debugLog('DEBUG', '命中短链缓存', { url, resolved: cached.url })
+    return cached.url
+  }
+  let current = url
+  let resolved = ''
+  const timeout = config.timeout && config.timeout > 0 ? Math.min(config.timeout, 10000) : 10000
+  try {
+    for (let hop = 0; hop < 4; hop++) {
+      const response = await http.get(current, {
+        maxRedirects: 0,
+        validateStatus: status => status >= 200 && status < 400,
+        timeout,
+        headers: config.userAgent ? { 'User-Agent': config.userAgent } : undefined,
+      })
+      const status = response.status
+      const location = response.headers?.location
+      if (status >= 300 && status < 400 && typeof location === 'string' && location) {
+        current = new URL(location, current).href
+        if (isBilibiliShortLink(current)) continue
+        break
+      }
+      resolved = current
+      if (status === 200) {
+        const currentHost = getHostname(current)
+        if (currentHost !== 'bilibili.com' && !currentHost.endsWith('.bilibili.com')) {
+          const html = typeof response.data === 'string' ? response.data : ''
+          const bvMatch = html.match(BV_ID_PATTERN)
+          if (bvMatch) resolved = `https://www.bilibili.com/video/${bvMatch[1]}`
+        }
+      }
+      break
+    }
+    if (!resolved) resolved = current
+    const normalized = normalizeBilibiliUrl(resolved)
+    const host = getHostname(normalized)
+    if (host !== 'bilibili.com' && !host.endsWith('.bilibili.com')) {
+      throw new Error('短链未指向哔哩哔哩')
+    }
+    store.set(url, { url: normalized, expire: Date.now() + 3600000 })
+    debugLog('INFO', '短链已展开', { from: url, to: normalized })
+    return normalized
+  } catch (error) {
+    debugLog('WARN', '短链展开失败，回退原链接', url, error instanceof Error ? error.message : String(error))
+    return url
+  }
+}
+
 function getCacheStore(http: AxiosInstance): Map<string, CacheEntry> {
   let store = cacheStores.get(http)
   if (!store) {
@@ -134,7 +233,8 @@ function describeParsed(parsed: ParsedData) {
 export async function fetchApi(http: AxiosInstance, config: FetchConfig, url: string, type: string, platformConf?: PlatformConf): Promise<ParsedData> {
   const cacheStore = getCacheStore(http)
   const cacheTTL = config.cacheTTL ?? 60000
-  const cacheKey = `${type}::${url}`
+  const effectiveUrl = type === 'bilibili' ? await resolveShortLink(http, url, config) : url
+  const cacheKey = `${type}::${effectiveUrl}`
   const cached = cacheStore.get(cacheKey)
   if (cached && cached.expire > Date.now()) {
     debugLog('INFO', '命中缓存', { cacheKey, ttlLeft: cached.expire - Date.now(), type: cached.data.type })
@@ -186,7 +286,7 @@ export async function fetchApi(http: AxiosInstance, config: FetchConfig, url: st
           debugLog('DEBUG', `${api.label} 跳过: 缺少 video_id`)
           break
         }
-        const params: Record<string, string> = api.videoIdParam ? { [api.videoIdParam]: lastVideoId } : { url }
+        const params: Record<string, string> = api.videoIdParam ? { [api.videoIdParam]: lastVideoId } : { url: effectiveUrl }
         if (config.authMode === 'query' && api.apiKey) params.key = api.apiKey
         const axiosConfig: AxiosRequestConfig = { params, headers }
         if (config.timeout !== undefined) axiosConfig.timeout = config.timeout

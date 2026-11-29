@@ -1,7 +1,7 @@
 {
   "name": "koishi-plugin-video-parser-all",
   "description": "Koishi 视频/图集解析插件，支持抖音/快手/B站/今日头条/千问/TikTok/豆包/即梦等主流平台",
-  "version": "1.7.8",
+  "version": "1.7.9",
   "main": "lib/index.js",
   "typings": "lib/index.d.ts",
   "files": [
